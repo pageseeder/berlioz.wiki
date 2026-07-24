@@ -3,6 +3,8 @@
 
 Berlioz has two distinct error layers. The **generator layer** handles exceptions thrown during content generation (within the XML pipeline). The **framework layer** handles everything the generator layer cannot: no matching service, XSLT failures, configuration errors, or uncaught generator exceptions when catch mode is off.
 
+Since 0.14.0, both layers emit **RFC 9457 Problem Details** by default. The pre-0.14 non-Problem-Details XML format still exists as a deprecated escape hatch (`berlioz.errors.problem=false`) for applications migrating their XSLT templates, but it — and the option that selects it — will be removed in 1.0.
+
 ---
 
 ## 2. Configuration Options
@@ -39,46 +41,44 @@ Controls whether generator exceptions are caught by Berlioz or re-thrown.
 
 ### `berlioz.errors.detail` — `ERROR_DETAIL`
 
-**Type:** string | **Default:** `"full"`
+**Type:** string | **Default:** `"minimal"`
 
 Controls how much diagnostic information is included in error responses. Applies to both the legacy format and the RFC 9457 problem format.
 
 | Value | What is included |
 |---|---|
 | `full` | Stack trace, cause chain, HTTP headers, HTTP parameters |
-| `standard` | Exception class and message only, no stack trace |
+| `standard` | Exception class, message, and source location (when available from a `SAXParseException`/`TransformerException`) — no stack trace |
 | `minimal` | HTTP status, title, and message only — no exception info |
 
 | Development | Production |
 |---|---|
 | `full` | `minimal` |
 
-> **Security note:** `minimal` is the safe-by-default fallback. Any unrecognised value also resolves to `MINIMAL`.
+> **Security note:** `minimal` is the safe-by-default fallback and the actual default. Any unrecognised value also resolves to `MINIMAL`. Set `berlioz.errors.detail=full` explicitly in development configurations — do not rely on a permissive default.
 
 ### `berlioz.errors.problem` — `ERROR_PROBLEM_FORMAT`
 
-**Type:** boolean | **Default:** `false`
+**Type:** boolean | **Default:** `true`
 
-When `true`, `ErrorHandlerServlet` emits an RFC 9457 `<problem>` XML document instead of the legacy `<server-error>` / `<client-error>` format.
+When `true` (the default), `ErrorHandlerServlet` and the generator-catch path emit RFC 9457 `<problem>` XML instead of the deprecated non-Problem-Details `<error>` format. Both formats are handled by the built-in failsafe XSLT, so switching does not break error page rendering.
 
-Both formats are handled by the built-in failsafe XSLT, so switching does not break error page rendering. The advantage of `true` is a machine-readable, standard format for APIs.
+> **Deprecated since 0.14.0, scheduled for removal in 1.0.** Problem Details will always be used from 1.0 onward. Set `berlioz.errors.problem=false` only as a temporary migration aid if existing XSLT templates still consume the pre-0.14 legacy XML shape — see [§7](#7-error-format-reference). This flag has no effect on JSON: JSON-configured servlets always emit `application/problem+json`, since there was never a legacy JSON representation to fall back to.
 
 | Development | Production |
 |---|---|
-| `true` (recommended for new projects) | `true` (recommended for new projects) |
-
-> **Backward compatibility:** defaults to `false` to avoid breaking applications that consume the legacy XML in their own XSLT templates.
+| `true` (default — no action needed) | `true` (default — no action needed) |
 
 ### `berlioz.errors.stylesheet` — `ERROR_STYLESHEET`
 
 **Type:** string | **Default:** `""` (empty — use built-in failsafe)
 
-Path relative to `WEB-INF` of a custom XSLT stylesheet for rendering error pages. Only used by `ErrorHandlerServlet` (the HTML/XML path).
+Path relative to `WEB-INF` of a custom XSLT stylesheet for rendering error pages. Only used by `ErrorHandlerServlet` (the HTML path).
 
 **Fallback chain:**
 1. `WEB-INF/<configured-value>` — if set and the file exists and is readable
 2. Built-in classpath template (`org/pageseeder/berlioz/xslt/failsafe-error-html.xsl`)
-3. Raw XML — if neither template loads (content type becomes `application/xml` or `application/problem+xml`)
+3. Raw XML — if neither template loads (content type becomes `application/xml`)
 
 | Development | Production |
 |---|---|
@@ -90,15 +90,15 @@ Path relative to `WEB-INF` of a custom XSLT stylesheet for rendering error pages
 
 ### 3.1 Generator-Level Errors (Inside the Pipeline)
 
-When a generator throws an exception, `XmlResponse` catches it and converts it to a `ProblemDetails` object. The XSLT pipeline still runs.
+When a generator throws an exception, the servlet layer catches it and converts it to a `ProblemDetails` object (when `ERROR_PROBLEM_FORMAT=true`, the default) or a legacy `<berlioz-exception>` element (when explicitly set to `false`). The XSLT pipeline still runs.
 
-**Exception → Problem mapping:**
+**Exception → Problem mapping** (with `ERROR_PROBLEM_FORMAT=true`):
 
 | Exception | HTTP Code | Problem type URN |
 |---|---|---|
 | `InvalidParameterException` | 400 | `urn:berlioz:problem:invalid-parameter` |
 | `UpstreamException` | 502 | `urn:berlioz:problem:upstream-error` |
-| Any `HttpException` subclass | Code from `getHttpCode()` | `urn:berlioz:problem:http-signal` |
+| Any other `HttpException` subclass, or one built via `HttpException.of(problem)` | Code from `getHttpCode()` / the carried `ProblemDetails` | `urn:berlioz:problem:http-signal` (default) or a custom type if `toProblem()` is overridden |
 | Any other `Exception` | 500 | `urn:berlioz:problem:generator-error` |
 
 For **non-direct services**, the problem is serialised as an inline `<problem>` element inside the `<content>` wrapper element — the full XML document including other generators is still passed to XSLT.
@@ -106,6 +106,8 @@ For **non-direct services**, the problem is serialised as an inline `<problem>` 
 For **direct services** (single generator, no envelope), the problem becomes the entire response document. Content type is `application/problem+xml`.
 
 If `ERROR_GENERATOR_CATCH=false` and the exception is not an `HttpException`, the exception is re-thrown and the framework calls `sendError()` instead.
+
+Response headers set on an `HttpException` via `.header(name, value)` (e.g. `Retry-After`) are carried through onto the actual HTTP response — see [§4](#4-generator-level-exception-api).
 
 ### 3.2 Framework-Level Errors (Outside the Pipeline)
 
@@ -122,18 +124,25 @@ sendError() called
 ├── Servlet media type is JSON?
 │   └── Write application/problem+json directly  (no XSLT)
 └── Default (HTML/XML servlets):
-    ├── Set ERROR_* request attributes
+    ├── Set ERROR_* request attributes, including BERLIOZ_ERROR_MEDIA_TYPE
+    │   (the matched service's configured content type)
     └── Dispatch to ErrorHandlerServlet
-        ├── resolveErrorStylesheet()
+        ├── resolveFormat(): JSON / HTML / XML, preferring BERLIOZ_ERROR_MEDIA_TYPE
+        │   over the URL extension (see below)
+        ├── resolveErrorStylesheet() for the HTML path
         │   ├── berlioz.errors.stylesheet configured & file exists → custom XSL
         │   └── fallback → built-in failsafe-error-html.xsl
-        └── If ERROR_PROBLEM_FORMAT=true → toProblemXML()   (<problem>)
-            If ERROR_PROBLEM_FORMAT=false → toLegacyXML()  (<server-error>/<client-error>)
+        └── If ERROR_PROBLEM_FORMAT=true → toProblemXml()   (<problem>)
+            If ERROR_PROBLEM_FORMAT=false → toLegacyXml()  (<error>)
 ```
+
+**Response format resolution** (`ErrorHandlerServlet.resolveFormat()`): the expected format is resolved from the `BERLIOZ_ERROR_MEDIA_TYPE` request attribute that `BerliozServlet` records from the matched servlet mapping's configured media type, before dispatching the error — this is more reliable than guessing from the URL extension, which breaks down for non-standard URL patterns. Only when that attribute is absent — errors that reach `ErrorHandlerServlet` directly via the container's `<error-page>` mechanism with no `BerliozServlet` involved, e.g. unmapped paths or static-resource errors — does it fall back to extension inference (`.json` → JSON, `.html` or empty → HTML, otherwise raw XML).
 
 ### 3.3 XSLT Failure Path
 
 When XSLT transformation fails, `BerliozServlet` calls `sendError()` with a 503 and a `BerliozErrorID` such as `berlioz-transform-not-found` or `berlioz-transform-dynamic-error`. The `ErrorHandlerServlet` picks up that ID and includes it in the error document type URI as `urn:berlioz:problem:<id-without-prefix>`.
+
+If the failure happens *while already rendering an error page* (a second XSLT failure during error rendering), Berlioz does not retry indefinitely: it gives the application's error handling one attempt, then falls back to `ErrorHandlerServlet.handleTerminal()`, a minimal renderer that uses only the built-in failsafe template and module-owned resources, bypassing any custom stylesheet.
 
 ---
 
@@ -149,6 +158,9 @@ throw InvalidParameterException.required("q");
 
 // Cannot parse value
 throw InvalidParameterException.invalidFormat("page", raw, "integer");
+
+// Cannot parse value, preserving the original parse exception as the cause
+throw InvalidParameterException.invalidFormat("page", raw, "integer", parseEx);
 
 // Value outside allowed range
 throw InvalidParameterException.outOfRange("count", raw, "must be >= 1");
@@ -167,13 +179,53 @@ throw new UpstreamException("Search index unavailable", "search-api");
 throw new UpstreamException("Timed out connecting to CMS", cause);
 ```
 
-**`HttpException`** (custom subclass) — any code 400–599:
+### `HttpException` — two ways to define custom signals
+
+`HttpException` is the base class for generator-level HTTP short-circuiting. It suppresses stack trace capture (it's a flow-control signal, not a bug) and always produces an RFC 9457 problem via `toProblem()`.
+
+**Registry pattern (recommended)** — define `ProblemDetails` constants once, throw them via `HttpException.of(...)`. No subclassing needed:
+
+```java
+// One-time definition, e.g. in a registry class
+static final ProblemDetails QUOTA_EXCEEDED = ProblemDetails.of(429)
+    .type("urn:myapp:problem:quota-exceeded")
+    .title("Rate Limit Exceeded");
+
+// In a generator
+throw HttpException.of(QUOTA_EXCEEDED.detail("Daily limit reached for user " + userId));
+
+// With a cause
+throw HttpException.of(QUOTA_EXCEEDED, cause);
+```
+
+**Subclassing (escape hatch)** — when the problem type and title are fixed for a given exception class, override `toProblem()`:
 
 ```java
 public class LegalHoldException extends HttpException {
   public LegalHoldException(String reason) { super(reason, 451); }
+
+  @Override
+  public ProblemDetails toProblem() {
+    return ProblemDetails.of(451)
+        .type("urn:myapp:problem:legal-hold")
+        .title("Unavailable For Legal Reasons")
+        .detail(getMessage());
+  }
 }
 ```
+
+Do not add an `exception` extension inside a custom `toProblem()` — the framework appends diagnostic detail (class, message, stack trace) automatically according to `berlioz.errors.detail`.
+
+### Setting response headers on an error
+
+`HttpException.header(name, value)` (and the equivalent `Response.header(name, value)` for non-exception paths) attaches transport-level headers that the framework carries onto the actual HTTP response — useful for things like `Retry-After` on a 429/503:
+
+```java
+throw HttpException.of(QUOTA_EXCEEDED.detail("Try again later"))
+    .header("Retry-After", "60");
+```
+
+`ProblemDetails` itself stays body-only per RFC 9457; headers are always set through `.header(...)`, never as problem fields. Only set headers a generator genuinely owns — framework-managed headers (`Content-Type`, `Content-Length`, `ETag`, `Cache-Control`, `Date`, `Set-Cookie`) are rejected or overwritten by the servlet layer.
 
 ### Using `ProblemDetails` directly (generator return value)
 
@@ -197,6 +249,22 @@ Use `Problems` factory methods to get framework-standard problem types:
 }
 ```
 
+### Extension vs. diagnostic members
+
+`ProblemDetails` distinguishes two kinds of extra data:
+
+- **Extension members** (`.extension(name, value)` or `.extension(ProblemExtension)`) — always serialized, part of the problem's public contract (e.g. `parameter`/`reason` on `InvalidParameterException`).
+- **Diagnostic members** (`.diagnostic(name, value)`, `.diagnostic(Throwable)`) — invisible by default. They are only folded into the response (via `forDetailLevel(level)`, applied automatically by the framework render layer) when `berlioz.errors.detail` is `standard` or `full`. This is the same mechanism the framework uses internally to attach exception detail, and it's the safe way for a generator to attach developer-only context (internal IDs, raw upstream payloads) without leaking it in production:
+
+```java
+return Response.problem(
+    ProblemDetails.of(502)
+        .type("urn:myapp:problem:upstream-timeout")
+        .title("Upstream Timeout")
+        .diagnostic("upstream-url", url)
+        .diagnostic(cause));
+```
+
 ---
 
 ## 5. `BerliozErrorID` Reference
@@ -215,9 +283,10 @@ The framework attaches one of these IDs to every error it generates. They appear
 | `berlioz-transform-dynamic-error` | XSLT runtime error |
 | `berlioz-generator-error-unchecked` | Generator threw unchecked exception |
 | `berlioz-generator-error-unforced` | Generator threw `BerliozException` |
+| `berlioz-generator-error-multiple` | More than one generator in the same service threw an error (`CompoundBerliozException`) |
 | `berlioz-invalid-parameter` | `InvalidParameterException` |
 | `berlioz-upstream-error` | `UpstreamException` |
-| `berlioz-http-signal` | Custom `HttpException` subclass |
+| `berlioz-http-signal` | Custom `HttpException` subclass or registry-based `HttpException.of(...)` |
 
 ---
 
@@ -229,17 +298,16 @@ The framework attaches one of these IDs to every error it generates. They appear
 <!-- config.xml -->
 <global-settings>
   <berlioz>
-    <errors handle="true" 
+    <errors handle="true"
             generator-catch="false"
-            detail="full"
-            problem="true" />
+            detail="full" />
   </berlioz>
 </global-settings>
 ```
 
 - `generator-catch=false` — let exceptions surface immediately with full detail rather than being swallowed into a problem response
 - `detail=full` — stack traces visible in the browser
-- `problem=true` — modern format from the start
+- `problem` is left unset — `true` (RFC 9457) is now the default
 
 ### Production
 
@@ -249,7 +317,6 @@ The framework attaches one of these IDs to every error it generates. They appear
     <errors handle="false"
             generator-catch="true"
             detail="minimal"
-            problem="true"
             stylesheet="xslt/error.xsl"/>
   </berlioz>
 </global-settings>
@@ -257,36 +324,49 @@ The framework attaches one of these IDs to every error it generates. They appear
 
 - `handle=false` — let the container dispatch to branded `web.xml` error pages
 - `generator-catch=true` — degrade gracefully; a single generator failure does not kill the page
-- `detail=minimal` — no internal info leaked to clients
+- `detail=minimal` — this is also the built-in default; set explicitly for clarity — no internal info leaked to clients
 - `stylesheet` — custom branded error page when Berlioz does handle an error itself
 
 > If you do not have custom `web.xml` error pages yet, temporarily set `handle=true` in production until they are in place.
+
+> **Migrating from pre-0.14 XSLT templates?** Only set `problem="false"` temporarily if your error stylesheet still expects the old `<server-error>`/`<client-error>` shape (now unified `<error>` — see [§7](#7-error-format-reference)). Plan to update the stylesheet and drop the flag before 1.0, when it is removed.
 
 ---
 
 ## 7. Error Format Reference
 
-### Legacy format (`ERROR_PROBLEM_FORMAT=false`)
+### Legacy format (`ERROR_PROBLEM_FORMAT=false`) — deprecated, removed in 1.0
 
-Root element is `server-error` (5xx) or `client-error` (4xx):
+Since 0.14.0 there is a single `<error>` root element (the old `<server-error>`/`<client-error>` split is gone); the HTTP class is carried in the `http-class` attribute instead of the element name:
 
 ```xml
 <?xml version="1.0"?>
-<server-error http-code="500" datetime="2026-06-29T..." id="berlioz-transform-dynamic-error">
-  <berlioz version="0.13.x"/>
+<error http-class="server-error" http-code="500" datetime="2026-06-29T..." id="berlioz-transform-dynamic-error">
+  <berlioz version="0.14.1"/>
   <title>Internal Server Error</title>
   <message>XSLT dynamic error ...</message>
   <request-uri>/home.html</request-uri>
   <servlet>BerliozServlet</servlet>
-  <!-- detail=standard adds: -->
+  <!-- detail=standard adds a summary: -->
   <exception class="javax.xml.transform.TransformerException">
     <message>...</message>
   </exception>
-  <!-- detail=full additionally adds: stack-trace, http-headers, http-parameters -->
-</server-error>
+  <!-- detail=full instead adds the full chain, plus http-headers and http-parameters: -->
+  <exception class="javax.xml.transform.TransformerException">
+    <message>...</message>
+    <stack-trace>...</stack-trace>
+    <cause>...</cause>
+  </exception>
+  <http-headers>
+    <header name="..." value="..."/>
+  </http-headers>
+  <http-parameters>
+    <parameter name="..." value="..."/>
+  </http-parameters>
+</error>
 ```
 
-### Problem format (`ERROR_PROBLEM_FORMAT=true`)
+### Problem format (`ERROR_PROBLEM_FORMAT=true`, default)
 
 ```xml
 <?xml version="1.0"?>
@@ -303,6 +383,10 @@ Root element is `server-error` (5xx) or `client-error` (4xx):
   </exception>
 </problem>
 ```
+
+### Response headers on error responses
+
+All framework-generated error responses are sent with `Cache-Control: no-store` (errors are never cached), plus any headers carried by the triggering `HttpException` (e.g. `Retry-After`) applied first, so framework-owned headers win on a name collision.
 
 ---
 
@@ -340,3 +424,5 @@ To use `ERROR_HANDLER=false` with container error pages, map `ErrorHandlerServle
 ```
 
 The `.auto` extension is a special Berlioz convention: `ErrorHandlerServlet` replaces it with the extension of the original request (`.html` → `/error.html`, `.xml` → `/error.xml`), so one error service can serve all formats.
+
+> When an error reaches `ErrorHandlerServlet` this way — directly via the container, with no `BerliozServlet` dispatch involved — there is no `BERLIOZ_ERROR_MEDIA_TYPE` attribute to resolve, so the response format falls back to inferring from the URL extension (see [§3.2](#32-framework-level-errors-outside-the-pipeline)).
